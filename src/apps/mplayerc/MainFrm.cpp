@@ -2645,7 +2645,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 			break;
 		case TIMER_STREAMPOSPOLLER2:
 			if (m_eMediaLoadState == MLS_LOADED) {
-				// --- MPCBE_DIAG_4K60_V1: diagnostic-only 1s logging, no behavior change.
+				// --- MPCBE_DIAG_4K60_V1: diagnostic-only (build trigger) 1s logging, no behavior change.
 				// Enabled only by env MPCBE_DIAG=1 or an "mpcbe-diag.enable" file beside the exe.
 				// Appends UTF-8 lines to %TEMP%\mpcbe-diag.log, flushed per line.
 				{
