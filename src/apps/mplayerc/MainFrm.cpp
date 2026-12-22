@@ -2645,6 +2645,226 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 			break;
 		case TIMER_STREAMPOSPOLLER2:
 			if (m_eMediaLoadState == MLS_LOADED) {
+				// --- MPCBE_DIAG_4K60_V1: diagnostic-only 1s logging, no behavior change.
+				// Enabled only by env MPCBE_DIAG=1 or an "mpcbe-diag.enable" file beside the exe.
+				// Appends UTF-8 lines to %TEMP%\mpcbe-diag.log, flushed per line.
+				{
+					static int s_diagEnabled = -1; // -1 = unchecked, 0 = off, 1 = on
+					static ULONGLONG s_diagLastLogTick = 0;
+					static int s_diagPrevDrawn = -1;
+					static ULONGLONG s_diagDrawnChangeTick = 0;
+					static bool s_diagStallReported = false;
+					static bool s_diagHeaderWritten = false;
+
+					if (s_diagEnabled < 0) {
+						s_diagEnabled = 0;
+						WCHAR envBuf[8] = {};
+						if (GetEnvironmentVariableW(L"MPCBE_DIAG", envBuf, _countof(envBuf)) > 0
+								&& wcscmp(envBuf, L"1") == 0) {
+							s_diagEnabled = 1;
+						}
+						if (!s_diagEnabled) {
+							WCHAR exePath[MAX_PATH] = {};
+							if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+								CString enablePath(exePath);
+								const int slash = enablePath.ReverseFind(L'\\');
+								if (slash >= 0) {
+									enablePath = enablePath.Left(slash + 1) + L"mpcbe-diag.enable";
+									if (GetFileAttributesW(enablePath) != INVALID_FILE_ATTRIBUTES) {
+										s_diagEnabled = 1;
+									}
+								}
+							}
+						}
+					}
+
+					if (s_diagEnabled) {
+						const ULONGLONG nowTick = GetTickCount64();
+						if (nowTick - s_diagLastLogTick >= 1000) {
+							s_diagLastLogTick = nowTick;
+
+							// Graph state
+							OAFilterState fs = (OAFilterState)-1;
+							const HRESULT hrState = m_pMC ? m_pMC->GetState(0, &fs) : E_POINTER;
+
+							// Position / duration / rate
+							REFERENCE_TIME rtPos = -1, rtDur = -1;
+							HRESULT hrPos = E_POINTER, hrDur = E_POINTER, hrRate = E_POINTER;
+							double rate = m_PlaybackRate;
+							if (m_pMS) {
+								hrPos = m_pMS->GetCurrentPosition(&rtPos);
+								hrDur = m_pMS->GetDuration(&rtDur);
+								hrRate = m_pMS->GetRate(&rate);
+							}
+
+							// Reference clock
+							HRESULT hrSync = E_POINTER, hrRef = E_POINTER;
+							REFERENCE_TIME rtRef = -1;
+							if (CComQIPtr<IMediaFilter> pMF = m_pGB) {
+								CComPtr<IReferenceClock> pClock;
+								hrSync = pMF->GetSyncSource(&pClock);
+								if (SUCCEEDED(hrSync) && pClock) {
+									hrRef = pClock->GetTime(&rtRef);
+								}
+							}
+
+							// Renderer quality properties (values preset to -1; see TIMER_STATS
+							// comment about a possible hang inside get_AvgFrameRate)
+							int qpAvgFrameRate = -1, qpAvgSync = -1, qpDevSync = -1;
+							int qpDrawn = -1, qpDropped = -1, qpJitter = -1;
+							if (m_pQP) {
+								m_pQP->get_AvgFrameRate(&qpAvgFrameRate);
+								m_pQP->get_AvgSyncOffset(&qpAvgSync);
+								m_pQP->get_DevSyncOffset(&qpDevSync);
+								m_pQP->get_FramesDrawn(&qpDrawn);
+								m_pQP->get_FramesDroppedInRenderer(&qpDropped);
+								m_pQP->get_Jitter(&qpJitter);
+							}
+
+							const int drawnDelta = (qpDrawn >= 0 && s_diagPrevDrawn >= 0)
+								? qpDrawn - s_diagPrevDrawn : -1;
+
+							// Stall detection: running but framesDrawn unchanged for >= 2 s.
+							// Log-only; no recovery action is taken.
+							bool stall = false;
+							bool stallEvent = false;
+							if (fs != State_Running || qpDrawn < 0 || s_diagPrevDrawn < 0) {
+								s_diagDrawnChangeTick = nowTick;
+								s_diagStallReported = false;
+							} else if (qpDrawn != s_diagPrevDrawn) {
+								s_diagDrawnChangeTick = nowTick;
+								s_diagStallReported = false;
+							} else if (nowTick - s_diagDrawnChangeTick >= 2000) {
+								stall = true;
+								if (!s_diagStallReported) {
+									stallEvent = true;
+									s_diagStallReported = true;
+								}
+							}
+							if (qpDrawn >= 0) {
+								s_diagPrevDrawn = qpDrawn;
+							}
+
+							// LAV Video active decoder, if present
+							CString lavName(L"-");
+							if (CComQIPtr<LAVVideo::ILAVVideoStatus> pLAV =
+									FindFilter(GUID_LAVVideoDecoder, m_pGB)) {
+								if (LPCWSTR decoderName = pLAV->GetActiveDecoderName()) {
+									lavName = decoderName;
+								}
+							}
+
+							// Filter list with IBufferInfo queue status where available
+							CString filters;
+							BeginEnumFilters(m_pGB, pEF, pBF) {
+								FILTER_INFO fi = {};
+								CString name(L"?");
+								if (SUCCEEDED(pBF->QueryFilterInfo(&fi))) {
+									name = fi.achName;
+									if (fi.pGraph) {
+										fi.pGraph->Release();
+									}
+								}
+								name.Replace(L';', L',');
+								name.Replace(L'[', L'(');
+								name.Replace(L']', L')');
+								if (!filters.IsEmpty()) {
+									filters += L"; ";
+								}
+								filters += name;
+								if (CComQIPtr<IBufferInfo> pBI = pBF.p) {
+									filters += L"(";
+									for (int i = 0, j = pBI->GetCount(); i < j; i++) {
+										int samples = -1, size = -1;
+										if (S_OK == pBI->GetStatus(i, samples, size)) {
+											if (i > 0) {
+												filters += L",";
+											}
+											filters.AppendFormat(L"%d samples/%d KB", samples, size / 1024);
+										}
+									}
+									filters += L")";
+								} else {
+									filters += L"(-)";
+								}
+							}
+							EndEnumFilters;
+
+							SYSTEMTIME st = {};
+							GetLocalTime(&st);
+
+							CString line;
+							line.Format(L"tick=%llu wall=%04u-%02u-%02u %02u:%02u:%02u.%03u "
+								L"state=%d state_hr=0x%08lx pos_ms=%lld dur_ms=%lld pos_hr=0x%08lx dur_hr=0x%08lx "
+								L"rate=%.3f rate_hr=0x%08lx ref_ms=%lld sync_hr=0x%08lx ref_hr=0x%08lx "
+								L"qp_fps100=%d qp_avg_sync=%d qp_dev_sync=%d drawn=%d drawn_delta=%d dropped=%d jitter=%d "
+								L"stall=%d lav=%s sub=%d filters=[%s]\r\n",
+								nowTick,
+								st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+								(int)fs, (unsigned long)hrState,
+								(long long)(rtPos / 10000), (long long)(rtDur / 10000),
+								(unsigned long)hrPos, (unsigned long)hrDur,
+								rate, (unsigned long)hrRate,
+								(long long)(rtRef / 10000), (unsigned long)hrSync, (unsigned long)hrRef,
+								qpAvgFrameRate, qpAvgSync, qpDevSync, qpDrawn, drawnDelta, qpDropped, qpJitter,
+								stall ? 1 : 0, lavName.GetString(), m_nCurSubtitle, filters.GetString());
+
+							if (stallEvent) {
+								CString stallLine;
+								stallLine.Format(L"STALL tick=%llu wall=%04u-%02u-%02u %02u:%02u:%02u.%03u "
+									L"pos_ms=%lld drawn=%d unchanged_ms=%llu\r\n",
+									nowTick,
+									st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+									(long long)(rtPos / 10000), qpDrawn,
+									nowTick - s_diagDrawnChangeTick);
+								line = stallLine + line;
+							}
+
+							// Append UTF-8 to %TEMP%\mpcbe-diag.log, flush every line.
+							WCHAR tempPath[MAX_PATH] = {};
+							if (GetTempPathW(MAX_PATH, tempPath) > 0) {
+								const CString logPath = CString(tempPath) + L"mpcbe-diag.log";
+								HANDLE hFile = CreateFileW(logPath, FILE_APPEND_DATA,
+									FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+									OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+								if (hFile != INVALID_HANDLE_VALUE) {
+									if (!s_diagHeaderWritten) {
+										s_diagHeaderWritten = true;
+										WCHAR exePath[MAX_PATH] = {};
+										GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+										char exeUtf8[MAX_PATH * 3] = {};
+										WideCharToMultiByte(CP_UTF8, 0, exePath, -1,
+											exeUtf8, sizeof(exeUtf8), nullptr, nullptr);
+										char header[1200] = {};
+										const int headerLen = _snprintf_s(header, sizeof(header), _TRUNCATE,
+											"MPCBE_DIAG_4K60_V1 exe=%s start=%04u-%02u-%02u %02u:%02u:%02u.%03u tick=%llu\r\n",
+											exeUtf8,
+											st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+											nowTick);
+										if (headerLen > 0) {
+											DWORD written = 0;
+											WriteFile(hFile, header, (DWORD)headerLen, &written, nullptr);
+										}
+									}
+									const int utf8Len = WideCharToMultiByte(CP_UTF8, 0,
+										line.GetString(), line.GetLength(), nullptr, 0, nullptr, nullptr);
+									if (utf8Len > 0) {
+										CStringA utf8;
+										char* buf = utf8.GetBuffer(utf8Len);
+										WideCharToMultiByte(CP_UTF8, 0, line.GetString(), line.GetLength(),
+											buf, utf8Len, nullptr, nullptr);
+										utf8.ReleaseBuffer(utf8Len);
+										DWORD written = 0;
+										WriteFile(hFile, utf8.GetString(), (DWORD)utf8Len, &written, nullptr);
+									}
+									FlushFileBuffers(hFile);
+									CloseHandle(hFile);
+								}
+							}
+						}
+					}
+				}
+				// --- end MPCBE_DIAG_4K60_V1 ---
 				auto& s = AfxGetAppSettings();
 				if (s.nCS < CS_STATUSBAR) {
 					s.bStatusBarIsVisible = false;
