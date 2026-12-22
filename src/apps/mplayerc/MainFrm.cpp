@@ -2645,7 +2645,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 			break;
 		case TIMER_STREAMPOSPOLLER2:
 			if (m_eMediaLoadState == MLS_LOADED) {
-				// --- MPCBE_WATCHDOG_4K60_V1: 1s logging + stall watchdog trial.
+				// --- MPCBE_WATCHDOG_4K60_V2: 1s logging + stall watchdog trial.
 				// Enabled only by env MPCBE_DIAG=1 or an "mpcbe-diag.enable" file beside the exe.
 				// Appends UTF-8 lines to %TEMP%\mpcbe-diag.log, flushed per line.
 				{
@@ -2661,6 +2661,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 					static ULONGLONG s_wdLastAttemptTick = 0;
 					static int s_wdConsecutiveAttempts = 0;
 					static int s_wdTotalAttempts = 0;
+					static int s_wdLowSecs = 0;
 
 					if (s_diagEnabled < 0) {
 						s_diagEnabled = 0;
@@ -2738,10 +2739,13 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								s_diagDrawnChangeTick = nowTick;
 								s_diagStallReported = false;
 								s_wdConsecutiveAttempts = 0;
+								s_wdLowSecs = 0;
 							} else if (qpDrawn != s_diagPrevDrawn) {
 								s_diagDrawnChangeTick = nowTick;
 								s_diagStallReported = false;
-								s_wdConsecutiveAttempts = 0;
+								if (drawnDelta > 10) {
+									s_wdConsecutiveAttempts = 0;
+								}
 							} else if (nowTick - s_diagDrawnChangeTick >= 2000) {
 								stall = true;
 								if (!s_diagStallReported) {
@@ -2753,28 +2757,27 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								s_diagPrevDrawn = qpDrawn;
 							}
 
-						// MPCBE_WATCHDOG_4K60_V1: drawn unchanged >=2s AND pos+ref frozen
-						// -> flush via in-place seek. Cooldown 10s, max 3 consecutive
-						// attempts (reset when drawn moves), max 30 total per session.
+						// MPCBE_WATCHDOG_4K60_V2: fps collapse (drawn_delta<=2 for 3s
+						// or qp_fps<5) -> flush via in-place seek to current pos.
+						// Cooldown 10s, max 3 consecutive, max 30 total per session.
 						CString watchdogLine;
 						{
-							const bool posFrozen = (rtPos >= 0 && rtPos == s_wdPrevPos);
-							const bool refFrozen = (rtRef >= 0 && rtRef == s_wdPrevRef);
-							if (stall && posFrozen && refFrozen) {
-								if (!s_wdFrozenSinceTick) s_wdFrozenSinceTick = s_diagDrawnChangeTick;
-							} else if (!stall) {
+							const bool lowFps = (fs == State_Running && qpDrawn > 100
+								&& drawnDelta >= 0 && (drawnDelta <= 2 || (qpAvgFrameRate >= 0 && qpAvgFrameRate < 500)));
+							if (lowFps) {
+								s_wdLowSecs++;
+								if (!s_wdFrozenSinceTick) s_wdFrozenSinceTick = nowTick;
+							} else {
+								s_wdLowSecs = 0;
 								s_wdFrozenSinceTick = 0;
 							}
 							const bool cooldownOk = !s_wdLastAttemptTick || (nowTick - s_wdLastAttemptTick >= 10000);
-							if (stall && posFrozen && refFrozen && cooldownOk
+							if (s_wdLowSecs >= 3 && cooldownOk
 									&& s_wdConsecutiveAttempts < 3 && s_wdTotalAttempts < 30
 									&& m_pMS && rtPos > 100000000LL && qpDrawn > 100
 									&& rtDur > 0 && rtPos < rtDur - 20000000LL) {
-								// Target: frozen pos + stall elapsed (audio kept playing),
-								// capped so we never jump near EOF.
-								REFERENCE_TIME rtTarget = rtPos + (REFERENCE_TIME)(nowTick - s_diagDrawnChangeTick) * 10000LL;
+								REFERENCE_TIME rtTarget = rtPos;
 								if (rtTarget > rtDur - 10000000LL) rtTarget = rtDur - 10000000LL;
-								if (rtTarget < rtPos) rtTarget = rtPos;
 								s_wdLastAttemptTick = nowTick;
 								s_wdConsecutiveAttempts++;
 								s_wdTotalAttempts++;
@@ -2783,14 +2786,15 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								m_bEndOfStream = false;
 								SYSTEMTIME wst = {}; GetLocalTime(&wst);
 								watchdogLine.Format(L"WATCHDOG tick=%llu wall=%04u-%02u-%02u %02u:%02u:%02u.%03u "
-									L"attempt=%d total=%d pos_ms=%lld target_ms=%lld drawn=%d unchanged_ms=%llu seek_hr=0x%08lx\r\n",
+									L"attempt=%d total=%d pos_ms=%lld target_ms=%lld drawn=%d drawn_delta=%d qp_fps100=%d low_secs=%d seek_hr=0x%08lx\r\n",
 									nowTick, wst.wYear, wst.wMonth, wst.wDay, wst.wHour, wst.wMinute, wst.wSecond, wst.wMilliseconds,
 									s_wdConsecutiveAttempts, s_wdTotalAttempts,
 									(long long)(rtPos / 10000), (long long)(rtTarget / 10000), qpDrawn,
-									nowTick - s_diagDrawnChangeTick, (unsigned long)hrSeek);
+									drawnDelta, qpAvgFrameRate, s_wdLowSecs, (unsigned long)hrSeek);
 								// Give the graph a fresh stall window after the seek.
 								s_diagDrawnChangeTick = nowTick;
 								s_diagStallReported = false;
+								s_wdLowSecs = 0;
 							}
 							s_wdPrevPos = rtPos;
 							s_wdPrevRef = rtRef;
@@ -2891,7 +2895,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 											exeUtf8, sizeof(exeUtf8), nullptr, nullptr);
 										char header[1200] = {};
 										const int headerLen = _snprintf_s(header, sizeof(header), _TRUNCATE,
-											"MPCBE_WATCHDOG_4K60_V1 exe=%s start=%04u-%02u-%02u %02u:%02u:%02u.%03u tick=%llu\r\n",
+											"MPCBE_WATCHDOG_4K60_V2 exe=%s start=%04u-%02u-%02u %02u:%02u:%02u.%03u tick=%llu\r\n",
 											exeUtf8,
 											st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
 											nowTick);
@@ -2918,7 +2922,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 						}
 					}
 				}
-				// --- end MPCBE_WATCHDOG_4K60_V1 ---
+				// --- end MPCBE_WATCHDOG_4K60_V2 ---
 				auto& s = AfxGetAppSettings();
 				if (s.nCS < CS_STATUSBAR) {
 					s.bStatusBarIsVisible = false;
