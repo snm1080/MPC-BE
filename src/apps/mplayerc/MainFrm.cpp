@@ -2664,7 +2664,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 					static int s_wdLowSecs = 0;
 					static ULONGLONG s_wdGraceUntilTick = 0;
 					static int s_wdRebuildTotal = 0;
-					static REFERENCE_TIME s_s_wdPendingRebuild = -1;
+					static REFERENCE_TIME s_wdPendingRebuild = -1;
 
 					if (s_diagEnabled < 0) {
 						s_diagEnabled = 0;
