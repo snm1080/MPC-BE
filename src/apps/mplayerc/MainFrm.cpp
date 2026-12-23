@@ -2645,7 +2645,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 			break;
 		case TIMER_STREAMPOSPOLLER2:
 			if (m_eMediaLoadState == MLS_LOADED) {
-				// --- MPCBE_WATCHDOG_4K60_V2: 1s logging + stall watchdog trial.
+				// --- MPCBE_WATCHDOG_4K60_V3: 1s logging + stall watchdog trial.
 				// Enabled only by env MPCBE_DIAG=1 or an "mpcbe-diag.enable" file beside the exe.
 				// Appends UTF-8 lines to %TEMP%\mpcbe-diag.log, flushed per line.
 				{
@@ -2662,6 +2662,8 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 					static int s_wdConsecutiveAttempts = 0;
 					static int s_wdTotalAttempts = 0;
 					static int s_wdLowSecs = 0;
+					static ULONGLONG s_wdGraceUntilTick = 0;
+					static int s_wdRebuildTotal = 0;
 
 					if (s_diagEnabled < 0) {
 						s_diagEnabled = 0;
@@ -2757,12 +2759,16 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								s_diagPrevDrawn = qpDrawn;
 							}
 
-						// MPCBE_WATCHDOG_4K60_V2: fps collapse (drawn_delta<=2 for 3s
-						// or qp_fps<5) -> flush via in-place seek to current pos.
-						// Cooldown 10s, max 3 consecutive, max 30 total per session.
+						// MPCBE_WATCHDOG_4K60_V3: fps collapse (drawn_delta<=2 for 3s
+						// or qp_fps<5) -> attempt 1: in-place seek flush; attempt 2+:
+						// full graph rebuild (CloseMedia+OpenCurPlaylistItem at pos-2s),
+						// since seek flush and VR device recreate both failed to revive.
+						// Cooldown 10s (20s grace after rebuild), max 3 consecutive,
+						// max 30 total / 10 rebuilds per session.
 						CString watchdogLine;
+						REFERENCE_TIME wdPendingRebuild = -1;
 						{
-							const bool lowFps = (fs == State_Running && qpDrawn > 100
+							const bool lowFps = (fs == State_Running && nowTick >= s_wdGraceUntilTick && qpDrawn > 100
 								&& drawnDelta >= 0 && (drawnDelta <= 2 || (qpAvgFrameRate >= 0 && qpAvgFrameRate < 500)));
 							if (lowFps) {
 								s_wdLowSecs++;
@@ -2776,19 +2782,29 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 									&& s_wdConsecutiveAttempts < 3 && s_wdTotalAttempts < 30
 									&& m_pMS && rtPos > 100000000LL && qpDrawn > 100
 									&& rtDur > 0 && rtPos < rtDur - 20000000LL) {
-								REFERENCE_TIME rtTarget = rtPos;
+								const bool doRebuild = s_wdConsecutiveAttempts >= 1 && s_wdRebuildTotal < 10;
+								REFERENCE_TIME rtTarget = doRebuild ? rtPos - 20000000LL : rtPos;
+								if (rtTarget < 0) rtTarget = 0;
 								if (rtTarget > rtDur - 10000000LL) rtTarget = rtDur - 10000000LL;
 								s_wdLastAttemptTick = nowTick;
 								s_wdConsecutiveAttempts++;
 								s_wdTotalAttempts++;
-								const HRESULT hrSeek = m_pMS->SetPositions(&rtTarget,
-									AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
+								HRESULT hrSeek = S_OK;
+								if (doRebuild) {
+									wdPendingRebuild = rtTarget;
+									s_wdRebuildTotal++;
+									s_wdGraceUntilTick = nowTick + 20000;
+								} else {
+									hrSeek = m_pMS->SetPositions(&rtTarget,
+										AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
+								}
 								m_bEndOfStream = false;
 								SYSTEMTIME wst = {}; GetLocalTime(&wst);
 								watchdogLine.Format(L"WATCHDOG tick=%llu wall=%04u-%02u-%02u %02u:%02u:%02u.%03u "
-									L"attempt=%d total=%d pos_ms=%lld target_ms=%lld drawn=%d drawn_delta=%d qp_fps100=%d low_secs=%d seek_hr=0x%08lx\r\n",
+									L"attempt=%d total=%d action=%s rebuilds=%d pos_ms=%lld target_ms=%lld drawn=%d drawn_delta=%d qp_fps100=%d low_secs=%d seek_hr=0x%08lx\r\n",
 									nowTick, wst.wYear, wst.wMonth, wst.wDay, wst.wHour, wst.wMinute, wst.wSecond, wst.wMilliseconds,
 									s_wdConsecutiveAttempts, s_wdTotalAttempts,
+									doRebuild ? L"rebuild" : L"seek", s_wdRebuildTotal,
 									(long long)(rtPos / 10000), (long long)(rtTarget / 10000), qpDrawn,
 									drawnDelta, qpAvgFrameRate, s_wdLowSecs, (unsigned long)hrSeek);
 								// Give the graph a fresh stall window after the seek.
@@ -2895,7 +2911,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 											exeUtf8, sizeof(exeUtf8), nullptr, nullptr);
 										char header[1200] = {};
 										const int headerLen = _snprintf_s(header, sizeof(header), _TRUNCATE,
-											"MPCBE_WATCHDOG_4K60_V2 exe=%s start=%04u-%02u-%02u %02u:%02u:%02u.%03u tick=%llu\r\n",
+											"MPCBE_WATCHDOG_4K60_V3 exe=%s start=%04u-%02u-%02u %02u:%02u:%02u.%03u tick=%llu\r\n",
 											exeUtf8,
 											st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
 											nowTick);
@@ -2920,9 +2936,31 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								}
 							}
 						}
+						// MPCBE_WATCHDOG_4K60_V3: execute graph rebuild after log flush.
+						if (wdPendingRebuild >= 0) {
+							s_diagPrevDrawn = -1;
+							const BOOL rebuildOk = OpenCurPlaylistItem(wdPendingRebuild, FALSE);
+							WCHAR tempPath2[MAX_PATH] = {};
+							if (GetTempPathW(MAX_PATH, tempPath2) > 0) {
+								char doneLine[256] = {};
+								const int doneLen = _snprintf_s(doneLine, sizeof(doneLine), _TRUNCATE,
+									"GRAPH_REBUILD_DONE tick=%llu ok=%d target_ms=%lld rebuilds=%d\r\n",
+									GetTickCount64(), rebuildOk ? 1 : 0,
+									(long long)(wdPendingRebuild / 10000), s_wdRebuildTotal);
+								HANDLE hDone = CreateFileW(CString(tempPath2) + L"mpcbe-diag.log",
+									FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+									OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+								if (hDone != INVALID_HANDLE_VALUE) {
+									DWORD written2 = 0;
+									if (doneLen > 0) WriteFile(hDone, doneLine, (DWORD)doneLen, &written2, nullptr);
+									FlushFileBuffers(hDone);
+									CloseHandle(hDone);
+								}
+							}
+						}
 					}
 				}
-				// --- end MPCBE_WATCHDOG_4K60_V2 ---
+				// --- end MPCBE_WATCHDOG_4K60_V3 ---
 				auto& s = AfxGetAppSettings();
 				if (s.nCS < CS_STATUSBAR) {
 					s.bStatusBarIsVisible = false;
