@@ -25,6 +25,7 @@
 #include "DXVAAllocator.h"
 #include "../FfmpegContext.h"
 #include "DSUtil/DSUtil.h"
+#include "../DecDiag.h"
 
 #define FF_DXVA2_WORKAROUND_SCALING_LIST_ZIGZAG 1 ///< Work around for DXVA2/Direct3D11 and old UVD/UVD+ ATI video cards
 #define FF_DXVA2_WORKAROUND_INTEL_CLEARVIDEO    2 ///< Work around for DXVA2/Direct3D11 and old Intel GPUs with ClearVideo interface
@@ -118,7 +119,9 @@ HRESULT CDXVA2Decoder::DeliverFrame()
 
 	m_pFilter->AddFrameSideData(pSample, pFrame);
 
+	const long long decDiagStart = decdiag::DeliverBegin((long long)(rtStart / 10000), "dxva2");
 	HRESULT hr = m_pFilter->GetOutputPin()->Deliver(pSample);
+	decdiag::DeliverEnd(decDiagStart, (long)hr, (long long)(rtStart / 10000), "dxva2");
 
 	if (bSizeChanged && biHeight) {
 		m_pFilter->NotifyEvent(EC_VIDEO_SIZE_CHANGED, MAKELPARAM(biWidth, abs(biHeight)), 0);
@@ -130,7 +133,9 @@ HRESULT CDXVA2Decoder::DeliverFrame()
 int CDXVA2Decoder::get_buffer_dxva(AVFrame *pic)
 {
 	IMediaSample* pSample = nullptr;
+	const long long decDiagGbStart = decdiag::GetBufferBegin();
 	HRESULT hr = m_pFilter->m_pDXVA2Allocator->GetBuffer(&pSample, nullptr, nullptr, 0);
+	decdiag::GetBufferEnd(decDiagGbStart, (long)hr, "dxva2");
 	if (FAILED(hr)) {
 		DLog(L"DXVA2Allocator->GetBuffer() failed: %s", HR2Str(hr));
 		return -1;

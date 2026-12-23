@@ -28,6 +28,7 @@
 #include "D3D11Decoder.h"
 #include "../MPCVideoDec.h"
 #include "../DxgiUtils.h"
+#include "../DecDiag.h"
 
 #include <dxgi1_2.h>
 
@@ -770,7 +771,9 @@ HRESULT CD3D11Decoder::DeliverFrame()
 
 	m_pFilter->AddFrameSideData(pSample, pFrame);
 
+	const long long decDiagStart = decdiag::DeliverBegin((long long)(rtStart / 10000), "d3d11");
 	HRESULT hr = m_pFilter->GetOutputPin()->Deliver(pSample);
+	decdiag::DeliverEnd(decDiagStart, (long)hr, (long long)(rtStart / 10000), "d3d11");
 
 	if (bSizeChanged && biHeight) {
 		m_pFilter->NotifyEvent(EC_VIDEO_SIZE_CHANGED, MAKELPARAM(biWidth, abs(biHeight)), 0);
@@ -848,7 +851,9 @@ int CD3D11Decoder::get_d3d11_buffer(struct AVCodecContext* c, AVFrame* frame, in
 
 	if (pDec->m_pAllocator) {
 		IMediaSample* pSample = nullptr;
+		const long long decDiagGbStart = decdiag::GetBufferBegin();
 		hr = pDec->m_pAllocator->GetBuffer(&pSample, nullptr, nullptr, 0);
+		decdiag::GetBufferEnd(decDiagGbStart, (long)hr, "d3d11");
 		if (SUCCEEDED(hr)) {
 			CD3D11MediaSample* pD3D11Sample = dynamic_cast<CD3D11MediaSample*>(pSample);
 
