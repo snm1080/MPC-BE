@@ -2664,6 +2664,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 					static int s_wdLowSecs = 0;
 					static ULONGLONG s_wdGraceUntilTick = 0;
 					static int s_wdRebuildTotal = 0;
+					static REFERENCE_TIME s_s_wdPendingRebuild = -1;
 
 					if (s_diagEnabled < 0) {
 						s_diagEnabled = 0;
@@ -2766,7 +2767,6 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 						// Cooldown 10s (20s grace after rebuild), max 3 consecutive,
 						// max 30 total / 10 rebuilds per session.
 						CString watchdogLine;
-						REFERENCE_TIME wdPendingRebuild = -1;
 						{
 							const bool lowFps = (fs == State_Running && nowTick >= s_wdGraceUntilTick && qpDrawn > 100
 								&& drawnDelta >= 0 && (drawnDelta <= 2 || (qpAvgFrameRate >= 0 && qpAvgFrameRate < 500)));
@@ -2791,7 +2791,7 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 								s_wdTotalAttempts++;
 								HRESULT hrSeek = S_OK;
 								if (doRebuild) {
-									wdPendingRebuild = rtTarget;
+									s_wdPendingRebuild = rtTarget;
 									s_wdRebuildTotal++;
 									s_wdGraceUntilTick = nowTick + 20000;
 								} else {
@@ -2937,16 +2937,18 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent)
 							}
 						}
 						// MPCBE_WATCHDOG_4K60_V3: execute graph rebuild after log flush.
-						if (wdPendingRebuild >= 0) {
+						if (s_wdPendingRebuild >= 0) {
 							s_diagPrevDrawn = -1;
-							const BOOL rebuildOk = OpenCurPlaylistItem(wdPendingRebuild, FALSE);
+							const REFERENCE_TIME rebuildTarget = s_wdPendingRebuild;
+							s_wdPendingRebuild = -1;
+							const BOOL rebuildOk = OpenCurPlaylistItem(rebuildTarget, FALSE);
 							WCHAR tempPath2[MAX_PATH] = {};
 							if (GetTempPathW(MAX_PATH, tempPath2) > 0) {
 								char doneLine[256] = {};
 								const int doneLen = _snprintf_s(doneLine, sizeof(doneLine), _TRUNCATE,
 									"GRAPH_REBUILD_DONE tick=%llu ok=%d target_ms=%lld rebuilds=%d\r\n",
 									GetTickCount64(), rebuildOk ? 1 : 0,
-									(long long)(wdPendingRebuild / 10000), s_wdRebuildTotal);
+									(long long)(rebuildTarget / 10000), s_wdRebuildTotal);
 								HANDLE hDone = CreateFileW(CString(tempPath2) + L"mpcbe-diag.log",
 									FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
 									OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
